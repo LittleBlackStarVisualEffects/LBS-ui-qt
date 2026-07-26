@@ -27,6 +27,11 @@ from ..style import get_ayon_style
 from ..data_models import MentionEntity, Team, User
 from .user_image import AYUserImage
 
+try:
+    from qtmaterialsymbols import get_icon  # type: ignore
+except ImportError:
+    from ..vendor.qtmaterialsymbols import get_icon
+
 # Mention prefix length -> AYON entity type. ``@`` = user, ``@@`` = version,
 # ``@@@`` = task.  The numbers are the count of leading ``@`` characters.
 # Teams share the single-``@`` level with users: the completer popup lists
@@ -40,6 +45,17 @@ MENTION_PREFIX: dict[str, str] = {
     "team": "@",
     "version": "@@",
     "task": "@@@",
+}
+
+# AYON entity type -> Material Symbols icon shown in the completer popup for
+# version/task rows (users/teams show an avatar instead). Keeps the version
+# and task popups visually consistent with the single-``@`` user popup, and
+# matches the mention toolbar's glyphs (``AYTextBox.mention_map`` in
+# text_box.py: version=layers, task=check_circle) so a mention shows the same
+# icon in both places.
+MENTION_ICON: dict[str, str] = {
+    "version": "layers",
+    "task": "check_circle",
 }
 # Anchor hrefs of this shape (``type:id``) are AYON mentions, not web links.
 _MENTION_HREF_RE = re.compile(
@@ -55,12 +71,33 @@ CODE_FG: QColor = QColor("#eeeeee")
 
 
 class UserCompleterDelegate(QStyledItemDelegate):
-    """Custom delegate to display user/team icon and name in completer."""
+    """Custom delegate for every mention level.
+
+    Users and teams render an avatar next to their name; versions and tasks
+    render a Material-Symbols type icon next to their label (and a dimmed
+    context ``detail``). All three share the same selection background so the
+    ``@``, ``@@`` and ``@@@`` popups look and select identically.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.icon_size = 20
         self._user_pixmap = {}
+        # entity type -> icon pixmap, keyed also by pen colour so the glyph
+        # follows the row's text colour.
+        self._icon_pixmap: dict[tuple[str, int], object] = {}
+
+    def _entity_icon_pixmap(self, mtype: str, color):
+        """Cached Material-Symbols pixmap for a version/task row."""
+        key = (mtype, color.rgb())
+        pixmap = self._icon_pixmap.get(key)
+        if pixmap is None:
+            icon_name = MENTION_ICON.get(mtype, "alternate_email")
+            pixmap = get_icon(icon_name, color=color).pixmap(
+                self.icon_size, self.icon_size
+            )
+            self._icon_pixmap[key] = pixmap
+        return pixmap
 
     def paint(
         self,
@@ -68,8 +105,10 @@ class UserCompleterDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         index,
     ) -> None:
-        """Paint the avatar and name of a user or team row."""
+        """Paint a user/team avatar row or a version/task icon row."""
         data = index.data(Qt.ItemDataRole.UserRole)
+        detail = ""
+        icon_pixmap = None
         if isinstance(data, Team):
             avatar_src = ""
             cache_key = f"team:{data.name}"
@@ -80,6 +119,9 @@ class UserCompleterDelegate(QStyledItemDelegate):
             cache_key = data.name
             display_name = data.full_name
             label = data.full_name
+        elif isinstance(data, MentionEntity):
+            label = data.label
+            detail = getattr(data, "detail", "") or ""
         else:
             super().paint(painter, option, index)
             return
@@ -92,33 +134,57 @@ class UserCompleterDelegate(QStyledItemDelegate):
         else:
             painter.fillRect(option.rect, option.palette.midlight())
 
-        # Draw avatar (teams get an initials avatar from the team name)
-        try:
-            icon_pixmap = self._user_pixmap[cache_key]
-        except KeyError:
-            user_image = AYUserImage(
-                src=avatar_src,
-                full_name=display_name,
-                size=self.icon_size,
-                outline=False,
-            )
-            icon_pixmap = user_image.pixmap()
-            self._user_pixmap[cache_key] = icon_pixmap
+        text_color = option.palette.text().color()
+
+        # Draw the leading glyph: an avatar for users/teams, a type icon for
+        # versions/tasks (rendered in the row's text colour).
+        if isinstance(data, MentionEntity):
+            icon_pixmap = self._entity_icon_pixmap(data.type, text_color)
+        else:
+            try:
+                icon_pixmap = self._user_pixmap[cache_key]
+            except KeyError:
+                user_image = AYUserImage(
+                    src=avatar_src,
+                    full_name=display_name,
+                    size=self.icon_size,
+                    outline=False,
+                )
+                icon_pixmap = user_image.pixmap()
+                self._user_pixmap[cache_key] = icon_pixmap
 
         icon_x = option.rect.x() + 4
         icon_y = option.rect.y() + (option.rect.height() - self.icon_size) // 2
         painter.drawPixmap(icon_x, icon_y, icon_pixmap)
 
-        # Draw name — pen set explicitly so it always contrasts with the
+        # Draw label — pen set explicitly so it always contrasts with the
         # background filled above, whatever pen the view handed us.
-        painter.setPen(option.palette.text().color())
+        painter.setPen(text_color)
         text_x = icon_x + self.icon_size + 8
-        text_rect = option.rect.adjusted(text_x, 0, 0, 0)
+        text_rect = option.rect.adjusted(text_x, 0, -4, 0)
         painter.drawText(
             text_rect,
             Qt.AlignmentFlag.AlignVCenter,
             label,
         )
+
+        # Draw the dimmed context detail (versions/tasks) after the label.
+        if detail:
+            label_width = option.fontMetrics.horizontalAdvance(label)
+            detail_rect = text_rect.adjusted(label_width + 12, 0, 0, 0)
+            if detail_rect.width() > 0:
+                dim = QColor(text_color)
+                dim.setAlpha(140)
+                painter.setPen(dim)
+                painter.drawText(
+                    detail_rect,
+                    Qt.AlignmentFlag.AlignVCenter,
+                    option.fontMetrics.elidedText(
+                        detail,
+                        Qt.TextElideMode.ElideRight,
+                        detail_rect.width(),
+                    ),
+                )
 
         painter.restore()
 
@@ -174,6 +240,10 @@ class MentionCompleterModel(QStandardItemModel):
     def _populate(self) -> None:
         self.clear()
         for entity in self.entities:
+            # Display text = clean label so completion filters on the label
+            # only; UserCompleterDelegate draws the dimmed ``detail`` context
+            # separately, and insert_mention_from_index inserts entity.label,
+            # so both filtering and the posted comment stay label-clean.
             item = QStandardItem(entity.label)
             item.setData(entity, Qt.ItemDataRole.UserRole)
             self.appendRow(item)
@@ -255,8 +325,9 @@ def setup_mention_completer(
         viewport = popup.viewport()
         if viewport:
             viewport.setPalette(get_ayon_style().model.base_palette)
+        # One delegate for every level: it renders avatars for users/teams
+        # and type icons for versions/tasks, so all three popups match.
         text_edit._user_delegate = UserCompleterDelegate(popup)
-        text_edit._default_delegate = QStyledItemDelegate(popup)
         popup.setItemDelegate(text_edit._user_delegate)
         popup.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint, True)
 
@@ -284,12 +355,10 @@ def _set_active_mention_model(text_edit: QTextEdit, mtype: str) -> None:
     text_edit.completer.setModel(model)
     popup = text_edit.completer.popup()
     if popup:
-        delegate = (
-            text_edit._user_delegate
-            if mtype == "user"
-            else text_edit._default_delegate
-        )
-        popup.setItemDelegate(delegate)
+        # The unified delegate handles all three levels (avatars for
+        # users/teams, type icons for versions/tasks); setting it after a
+        # model swap keeps it installed on the (possibly recreated) popup.
+        popup.setItemDelegate(text_edit._user_delegate)
 
 
 def on_users_updated(text_edit: QTextEdit):
@@ -437,6 +506,62 @@ def insert_mention_from_index(
     popup = text_edit.completer.popup()
     if popup:
         popup.hide()
+
+
+def delete_mention_before_cursor(text_edit: QTextEdit) -> bool:
+    """Delete a whole mention token when Backspace lands on it.
+
+    Mentions are inserted as a single anchor fragment (``[label](type:id)``,
+    see :func:`insert_mention_from_index`). Without this, Backspace erases the
+    label one character at a time, leaving a broken half-mention whose anchor
+    still resolves to the original entity. When the character Backspace would
+    remove belongs to a mention anchor, the entire anchor run is removed
+    instead.
+
+    Args:
+        text_edit: The editor receiving the Backspace key.
+
+    Returns:
+        ``True`` when a mention was removed (the caller should then swallow
+        the key event); ``False`` to let normal Backspace handling proceed.
+    """
+    if text_edit.isReadOnly():
+        return False
+    cursor = text_edit.textCursor()
+    # A selection has its own delete semantics; only act on a bare caret.
+    if cursor.hasSelection():
+        return False
+    pos = cursor.position()
+    if pos == 0:
+        return False
+
+    target = pos - 1  # the character Backspace would delete
+    block = cursor.block()
+    it = block.begin()
+    while not it.atEnd():
+        fragment = it.fragment()
+        if fragment.isValid():
+            start = fragment.position()
+            end = start + fragment.length()
+            if start <= target < end:
+                fmt = fragment.charFormat()
+                if fmt.isAnchor() and _MENTION_HREF_RE.match(
+                    fmt.anchorHref() or ""
+                ):
+                    edit = text_edit.textCursor()
+                    edit.beginEditBlock()
+                    edit.setPosition(start)
+                    edit.setPosition(
+                        end, QTextCursor.MoveMode.KeepAnchor
+                    )
+                    edit.removeSelectedText()
+                    edit.endEditBlock()
+                    text_edit.setTextCursor(edit)
+                    return True
+                # Backspace is over a normal fragment - nothing special.
+                return False
+        it += 1
+    return False
 
 
 def on_completer_text_changed(

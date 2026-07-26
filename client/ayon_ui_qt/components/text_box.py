@@ -44,6 +44,7 @@ from .comment_completion import (
     CODE_BG,
     CODE_FG,
     apply_code_block_backgrounds,
+    delete_mention_before_cursor,
     format_comment_on_change,
     markdown_with_clean_emphasis,
     on_completer_key_press,
@@ -159,6 +160,14 @@ class AYTextEditor(AYTextEdit):
     def keyPressEvent(self, event) -> None:
         """Handle key press events for completer."""
         if on_completer_key_press(self, event):
+            event.accept()
+            return
+
+        # Backspace over a mention removes the whole @user/@@version/@@@task
+        # token rather than one label character at a time.
+        if event.key() == Qt.Key.Key_Backspace and (
+            delete_mention_before_cursor(self)
+        ):
             event.accept()
             return
 
@@ -1101,6 +1110,16 @@ class AYTextBox(AYContainer):
         self.edit_field._team_list = self._team_list = data.teams
         # Rebuilds the merged user+team completer model.
         on_users_updated(self.edit_field)
+        # Versions/tasks feed the deeper ``@@``/``@@@`` completer levels.
+        # getattr keeps this safe against older ProjectData without the fields.
+        self.edit_field._version_list = self._version_list = (
+            getattr(data, "versions", None) or []
+        )
+        on_versions_updated(self.edit_field)
+        self.edit_field._task_list = self._task_list = (
+            getattr(data, "tasks", None) or []
+        )
+        on_tasks_updated(self.edit_field)
 
     def set_team_list(self, teams: list) -> None:
         """Update the data source for ``@team`` mention completion.

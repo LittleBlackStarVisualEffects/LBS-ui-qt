@@ -119,6 +119,17 @@ class FileModel:
     frame: int = 0
     start_frame: int = 0  # for sequences, to compute the actual frame number
 
+    @property
+    def display_frame(self) -> int:
+        """Sequence frame this attachment refers to (``-1`` when it has none).
+
+        Sequences start at 1, so subtract 1; a non-positive ``frame`` (e.g. a
+        pasted screenshot) has no frame and yields ``-1``.
+        """
+        if self.frame > 0:
+            return self.start_frame + self.frame - 1
+        return -1
+
 
 @dataclass(unsafe_hash=True)
 class CommentModel:
@@ -205,6 +216,10 @@ class MentionEntity:
     id: str
     label: str
     type: str  # "user" | "team" | "version" | "task"
+    # Optional context shown (dimmed) after the label in the completer popup
+    # only — e.g. a folder path to disambiguate same-named tasks. NOT part of
+    # the inserted mention text, so posted comments stay clean.
+    detail: str = ""
 
 
 @dataclass
@@ -232,6 +247,11 @@ class ProjectData:
     anatomy: dict[str, Any]
     comment_category: List[CommentCategory]
     current_user: Optional[User]
+    # Mention completion sources for the ``@@`` (version) and ``@@@`` (task)
+    # levels. Users/teams drive the single-``@`` level; these drive the two
+    # deeper levels. Populated per review context, so they default to empty.
+    versions: List[MentionEntity] = field(default_factory=list)
+    tasks: List[MentionEntity] = field(default_factory=list)
 
     @staticmethod
     def not_set():
@@ -243,6 +263,8 @@ class ProjectData:
             anatomy={},
             comment_category=[],
             current_user=None,
+            versions=[],
+            tasks=[],
         )
 
 

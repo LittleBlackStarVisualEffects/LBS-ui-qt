@@ -234,6 +234,8 @@ class AYCommentField(AYTextEdit):
         num_lines: int = 0,
         user_list: list[User] | None = None,
         team_list: list | None = None,
+        version_list: list | None = None,
+        task_list: list | None = None,
         model: CommentModel | None = None,
         variant: Variants = Variants.Default,
         **kwargs,
@@ -243,6 +245,10 @@ class AYCommentField(AYTextEdit):
         self._read_only: bool = read_only
         self._user_list: list[User] = user_list or []
         self._team_list: list = team_list or []
+        # Feed the @@ (version) / @@@ (task) completer levels; must be set
+        # before super().__init__ runs setup_mention_completer below.
+        self._version_list: list = version_list or []
+        self._task_list: list = task_list or []
         self._data = model
         self._bg_color = None
         self._checkbox_handler: CheckboxHandler | None = None
@@ -607,6 +613,10 @@ class AYImageAttachment(QLabel):
     no_img = None
     cacher_tmp_dir: Path | None = None
 
+    # Emitted with the note's frame when the frame badge is clicked. The host
+    # (review tool) uses it to jump playback to that frame.
+    frame_clicked = Signal(int)
+
     def __init__(
         self,
         parent: QWidget | None = None,
@@ -753,9 +763,18 @@ class AYImageAttachment(QLabel):
         )
 
     def mousePressEvent(self, event):
-        """Handle click to show full-size image."""
+        """Route clicks: the frame badge jumps playback, the image opens full.
+
+        The bottom label strip (the ``_label_height`` band showing the frame
+        number) acts as a "go to frame" button when a real frame is known;
+        clicking the thumbnail above it still opens the full-size gallery.
+        """
         if event.button() == Qt.MouseButton.LeftButton:
-            self._show_full_size()
+            badge_top = self.height() - self._label_height
+            if self._frame > 0 and event.pos().y() >= badge_top:
+                self.frame_clicked.emit(self._frame)
+            else:
+                self._show_full_size()
         super().mousePressEvent(event)
 
     def _show_full_size(self):
@@ -850,6 +869,8 @@ class AYComment(AYContainer):
 
     comment_deleted = Signal(object)
     comment_edited = Signal(object)
+    # Re-emitted from an attachment's frame badge (carries the note frame).
+    frame_clicked = Signal(int)
 
     def __init__(
         self,
@@ -857,11 +878,15 @@ class AYComment(AYContainer):
         data: CommentModel | None = None,
         user_list: list[User] | None = None,
         team_list: list | None = None,
+        version_list: list | None = None,
+        task_list: list | None = None,
         **kwargs,
     ):
         self._data = data if data else CommentModel()
         self._user_list: list[User] = user_list or []
         self._team_list: list = team_list or []
+        self._version_list: list = version_list or []
+        self._task_list: list = task_list or []
         self._bg_color = None
         self._image_widgets = {}
         self._attachments_built = False
@@ -979,6 +1004,8 @@ class AYComment(AYContainer):
             read_only=True,
             user_list=self._user_list,
             team_list=self._team_list,
+            version_list=self._version_list,
+            task_list=self._task_list,
             model=self._data,
             variant=AYCommentField.Variants.High,
         )
@@ -1021,6 +1048,13 @@ class AYComment(AYContainer):
         self.editor_lyt.add_layout(self._build_editor_toolbar(), stretch=0)
         self.add_widget(self.editor_lyt)
         self._build_edit_buttons()
+
+    def _frame_for_file(self, file_id: str) -> int:
+        """Display frame for an attachment (``-1`` when it has no frame)."""
+        for file_model in getattr(self._data, "files", None) or []:
+            if file_model.id == file_id:
+                return file_model.display_frame
+        return -1
 
     def _build_image_attachments(self):
         """Build and display image attachments as separate clickable widgets.
@@ -1065,11 +1099,7 @@ class AYComment(AYContainer):
 
         # Build gallery images list for navigation
         gallery_images = [
-            (
-                f.local_path,
-                f"Frame {f.start_frame + f.frame - 1 if f.frame > 0 else -1}",
-            )
-            for f in valid_files
+            (f.local_path, f"Frame {f.display_frame}") for f in valid_files
         ]
 
         # Second pass: create widgets with gallery support
@@ -1080,16 +1110,6 @@ class AYComment(AYContainer):
             # coerce any invalid thumb path to None.
             thumb_path = getattr(file_model, "thumb_local_path", None) or None
 
-            # frame sequences start at 1, so we need to subtract 1 to get the
-            # actual frame number.
-            # if frame is 0 or negative, we treat it as n/a. This happens when
-            # attaching a screenshot or external file.
-            frame = (
-                file_model.start_frame + file_model.frame - 1
-                if file_model.frame > 0
-                else -1
-            )
-
             # Create image widget with gallery support
             image_widget = AYImageAttachment(
                 parent=self,
@@ -1097,10 +1117,11 @@ class AYComment(AYContainer):
                 thumb_path=thumb_path,
                 max_width=max_image_width,
                 max_height=max_image_height,
-                frame=frame,
+                frame=file_model.display_frame,
                 gallery_images=gallery_images,
                 gallery_index=idx,
             )
+            image_widget.frame_clicked.connect(self.frame_clicked)
 
             self.images_container.add_widget(image_widget)
             self._image_widgets[file_model.id] = image_widget
@@ -1238,7 +1259,9 @@ class AYComment(AYContainer):
                 thumb_path=thumb_path,
                 max_width=100,
                 max_height=47,
+                frame=self._frame_for_file(file_id),
             )
+            image_attachment.frame_clicked.connect(self.frame_clicked)
             self.images_container.add_widget(image_attachment)
             self._image_widgets[file_id] = image_attachment
             return
