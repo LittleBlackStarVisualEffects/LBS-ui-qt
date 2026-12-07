@@ -220,6 +220,10 @@ class MentionEntity:
     # only — e.g. a folder path to disambiguate same-named tasks. NOT part of
     # the inserted mention text, so posted comments stay clean.
     detail: str = ""
+    # True for the entity the user is looking at right now (e.g. the playing
+    # shot's tasks in a review). The completer popup marks these rows and
+    # preselects the first one; hosts are expected to list them first.
+    current: bool = False
 
 
 @dataclass

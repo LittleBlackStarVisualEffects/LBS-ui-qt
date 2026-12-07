@@ -7,6 +7,7 @@ from qtpy.QtCore import QModelIndex, QSize, Qt
 from qtpy.QtGui import (
     QColor,
     QFont,
+    QFontMetrics,
     QPainter,
     QStandardItem,
     QStandardItemModel,
@@ -108,6 +109,7 @@ class UserCompleterDelegate(QStyledItemDelegate):
         """Paint a user/team avatar row or a version/task icon row."""
         data = index.data(Qt.ItemDataRole.UserRole)
         detail = ""
+        is_current = False
         icon_pixmap = None
         if isinstance(data, Team):
             avatar_src = ""
@@ -122,6 +124,7 @@ class UserCompleterDelegate(QStyledItemDelegate):
         elif isinstance(data, MentionEntity):
             label = data.label
             detail = getattr(data, "detail", "") or ""
+            is_current = bool(getattr(data, "current", False))
         else:
             super().paint(painter, option, index)
             return
@@ -135,11 +138,22 @@ class UserCompleterDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, option.palette.midlight())
 
         text_color = option.palette.text().color()
+        accent_color = option.palette.highlight().color()
+
+        # Mark the entity in view (e.g. the playing shot's tasks) with an
+        # accent bar down the left edge, an accent icon and a bold label.
+        if is_current:
+            painter.fillRect(
+                option.rect.x(), option.rect.y(), 3, option.rect.height(),
+                accent_color,
+            )
 
         # Draw the leading glyph: an avatar for users/teams, a type icon for
         # versions/tasks (rendered in the row's text colour).
         if isinstance(data, MentionEntity):
-            icon_pixmap = self._entity_icon_pixmap(data.type, text_color)
+            icon_pixmap = self._entity_icon_pixmap(
+                data.type, accent_color if is_current else text_color
+            )
         else:
             try:
                 icon_pixmap = self._user_pixmap[cache_key]
@@ -160,6 +174,12 @@ class UserCompleterDelegate(QStyledItemDelegate):
         # Draw label — pen set explicitly so it always contrasts with the
         # background filled above, whatever pen the view handed us.
         painter.setPen(text_color)
+        label_metrics = option.fontMetrics
+        if is_current:
+            bold = QFont(option.font)
+            bold.setBold(True)
+            painter.setFont(bold)
+            label_metrics = QFontMetrics(bold)
         text_x = icon_x + self.icon_size + 8
         text_rect = option.rect.adjusted(text_x, 0, -4, 0)
         painter.drawText(
@@ -167,10 +187,11 @@ class UserCompleterDelegate(QStyledItemDelegate):
             Qt.AlignmentFlag.AlignVCenter,
             label,
         )
+        painter.setFont(option.font)
 
         # Draw the dimmed context detail (versions/tasks) after the label.
         if detail:
-            label_width = option.fontMetrics.horizontalAdvance(label)
+            label_width = label_metrics.horizontalAdvance(label)
             detail_rect = text_rect.adjusted(label_width + 12, 0, 0, 0)
             if detail_rect.width() > 0:
                 dim = QColor(text_color)
@@ -590,13 +611,27 @@ def on_completer_text_changed(
     _set_active_mention_model(text_edit, MENTION_LEVELS[level])
     text_edit.completer.setCompletionPrefix(prefix)
     show_completer_popup(text_edit, run_start)
-    # Auto-select if only one item
-    popup = text_edit.completer.popup()
-    if popup:
-        popup_model = popup.model()
-        row_count = popup_model.rowCount() if popup_model else 0
-        if row_count == 1:
-            popup.setCurrentIndex(popup_model.index(0, 0))
+    preselect_completer_row(text_edit.completer.popup())
+
+
+def preselect_completer_row(popup) -> bool:
+    """Select the popup's first row when it is the obvious choice.
+
+    That is when it is the only row, or when it is flagged ``current`` (the
+    entity in view, which hosts list first), so Enter picks it directly.
+
+    Returns:
+        True if a row was selected.
+    """
+    popup_model = popup.model() if popup else None
+    if not popup_model or not popup_model.rowCount():
+        return False
+    first = popup_model.index(0, 0)
+    entity = first.data(Qt.ItemDataRole.UserRole)
+    if popup_model.rowCount() == 1 or getattr(entity, "current", False):
+        popup.setCurrentIndex(first)
+        return True
+    return False
 
 
 def show_completer_popup(text_edit: QTextEdit, at_pos: int) -> None:
